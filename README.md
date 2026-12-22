@@ -40,4 +40,6 @@ Players connect directly, so a technically minded player could see another playe
 | `test.js` | Rule checks. Run with `node test.js`. |
 | `vendor/peerjs.min.js` | PeerJS, MIT license. |
 
+test
+
 Easy things to change: suit names, card counts and `roundScore` in `rules.js`; colors at the top of `style.css`; `TURN_LIMIT` in `network.js`.
