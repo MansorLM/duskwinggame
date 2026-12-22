@@ -2,50 +2,65 @@
 const assert = require('assert');
 const R = require('./rules.js');
 
-const moth = (s, v) => ({ id: s + '-' + v, s, v });
-const eclipse = n => ({ id: 'eclipse-' + n, k: 'eclipse' });
-const echo = n => ({ id: 'echo-' + n, k: 'echo' });
-const winner = (moon, ...cards) => R.resolveTrick(cards.map((card, seat) => ({ seat, card })), moon).winner;
+const card = (s, v) => ({ id: s + '-' + v, s, v });
+const sorcerer = n => ({ id: 'sorcerer-' + n, k: 'sorcerer' });
+const fool = n => ({ id: 'fool-' + n, k: 'fool' });
+const asTrick = cards => cards.map((c, seat) => ({ seat, card: c }));
+const winner = (trump, ...cards) => R.resolveTrick(asTrick(cards), trump).winner;
 
-// Tricks (0 Ember, 1 Fern, 2 Tide, 3 Rose)
-assert.strictEqual(winner(null, moth(0, 5), moth(0, 9), moth(1, 12)), 1, 'highest of led suit');
-assert.strictEqual(winner(1, moth(0, 5), moth(0, 9), moth(1, 1)), 2, 'moon beats led suit');
-assert.strictEqual(winner(null, moth(0, 5), moth(0, 9), eclipse(1)), 0, 'eclipse: lowest wins');
-assert.strictEqual(winner(1, moth(0, 2), moth(1, 9), moth(1, 4), eclipse(1)), 2, 'eclipse: lowest moon wins');
-assert.strictEqual(winner(null, moth(0, 5), eclipse(1), eclipse(2), moth(0, 9)), 3, 'two eclipses cancel');
-assert.strictEqual(winner(null, moth(0, 9), echo(1), moth(0, 3)), 1, 'echo beats its original');
-assert.strictEqual(winner(null, moth(0, 9), eclipse(1), echo(1)), 2, 'echo skips an eclipse');
-assert.strictEqual(winner(null, echo(1), moth(2, 3), moth(0, 9)), 1, 'empty echo does not set suit');
-assert.strictEqual(winner(null, echo(1), eclipse(1), echo(2)), 0, 'all specials: leader wins');
+// Deck and hand sizes
+assert.strictEqual(R.makeDeck().length, 60);
+assert.strictEqual(new Set(R.makeDeck().map(c => c.id)).size, 60);
+assert.deepStrictEqual([2, 3, 4, 5, 6].map(n => R.handSizes(20, n).length), [20, 20, 15, 12, 10]);
+assert.deepStrictEqual(R.handSizes(5, 4), [1, 2, 3, 4, 5]);
+
+// Tricks (0 Flame, 1 Blade, 2 Elixir, 3 Crown)
+assert.strictEqual(winner(null, card(0, 5), card(0, 9), card(1, 13)), 1, 'highest of the suit led');
+assert.strictEqual(winner(1, card(0, 5), card(0, 13), card(1, 1)), 2, 'trump beats the suit led');
+assert.strictEqual(winner(1, card(0, 5), card(1, 4), card(1, 9)), 2, 'highest trump wins');
+assert.strictEqual(winner(1, card(1, 13), sorcerer(1), sorcerer(2)), 1, 'first Sorcerer wins');
+assert.strictEqual(winner(null, fool(1), card(2, 3), card(0, 9)), 1, 'suit card after a Fool sets the suit');
+assert.strictEqual(winner(null, fool(1), fool(2), fool(3)), 0, 'all Fools: first wins');
 
 // Following suit
-const hand = [moth(0, 2), moth(1, 3), echo(1)];
-const ids = trick => R.legalCards(hand, trick, null).map(c => c.id);
-assert.deepStrictEqual(ids([{ seat: 0, card: moth(0, 8) }]), ['0-2', 'echo-1']);
-assert.strictEqual(ids([{ seat: 0, card: moth(3, 8) }]).length, 3);
-assert.strictEqual(ids([{ seat: 0, card: eclipse(1) }]).length, 3);
+const hand = [card(0, 2), card(1, 3), fool(1), sorcerer(1)];
+const ids = (...cards) => R.legalCards(hand, asTrick(cards), null).map(c => c.id);
+assert.deepStrictEqual(ids(card(0, 8)), ['0-2', 'fool-1', 'sorcerer-1'], 'follow, or play a special');
+assert.strictEqual(ids(card(3, 8)).length, 4, 'cannot follow: anything');
+assert.strictEqual(ids(fool(2)).length, 4, 'Fool led: no suit yet');
+assert.deepStrictEqual(ids(fool(2), card(1, 8)), ['1-3', 'fool-1', 'sorcerer-1']);
+assert.strictEqual(ids(sorcerer(2), card(0, 8)).length, 4, 'Sorcerer led: no suit all trick');
+assert.strictEqual(ids(card(0, 8), sorcerer(2)).length, 3, 'suit led first still binds');
 
 // Scoring
-assert.strictEqual(R.roundScore(0, 0, 0), 5);
-assert.strictEqual(R.roundScore(2, 2, 1), 13);
-assert.strictEqual(R.roundScore(1, 1, 9), 14);
-assert.strictEqual(R.roundScore(3, 1, 4), -4);
+assert.strictEqual(R.roundScore(0, 0), 20);
+assert.strictEqual(R.roundScore(2, 2), 40);
+assert.strictEqual(R.roundScore(3, 1), -20);
+assert.strictEqual(R.roundScore(0, 2), -20);
 
 // Whole games played by bots
-let hits = 0, calls = 0;
+let hits = 0, calls = 0, picks = 0;
 for (let n = R.MIN_PLAYERS; n <= R.MAX_PLAYERS; n++) {
-  for (const peak of [4, 6, 8]) {
-    for (let run = 0; run < 100; run++) {
-      const g = R.createGame(Array.from({ length: n }, (_, i) => ({ name: 'P' + i })), peak);
+  for (const longest of [5, 10, 20]) {
+    for (let run = 0; run < 60; run++) {
+      const g = R.createGame(Array.from({ length: n }, (_, i) => ({ name: 'P' + i })), longest);
       let steps = 0;
       while (g.phase !== 'over') {
         assert(++steps < 5000, 'game got stuck');
-        if (g.phase === 'bid') {
-          const view = R.viewFor(g, 0);
-          assert(view.bids.slice(1).every(b => b === null), 'calls stay secret');
-          for (let s = 0; s < n; s++) assert(R.bid(g, s, R.botBid(g, s)));
+        const wrong = (g.turn + 1) % n;
+        if (g.sizes[g.round] * n === 60) assert(g.trumpCard === null && g.trump === null, 'no trump when all cards are dealt');
+        if (g.phase === 'trump') {
+          picks++;
+          assert(g.turn === g.dealer && g.trumpCard.k === 'sorcerer');
+          assert(!R.chooseTrump(g, wrong, 0) && !R.bid(g, g.turn, 0) && !R.chooseTrump(g, g.turn, 4));
+          assert(R.chooseTrump(g, g.turn, R.botTrump(g, g.turn)));
+          assert.strictEqual(g.turn, (g.dealer + 1) % n);
+        } else if (g.phase === 'bid') {
+          assert(!R.bid(g, wrong, 0), 'no bidding out of turn');
+          assert(R.bid(g, g.turn, R.botBid(g, g.turn)));
+          if (g.phase === 'play') assert.strictEqual(g.turn, (g.dealer + 1) % n, 'left of dealer leads');
         } else if (g.phase === 'play') {
-          assert(!R.play(g, (g.turn + 1) % n, g.hands[(g.turn + 1) % n][0]?.id), 'no playing out of turn');
+          assert(!R.play(g, wrong, g.hands[wrong][0]?.id), 'no playing out of turn');
           assert(R.play(g, g.turn, R.botPlay(g, g.turn)));
         } else if (g.phase === 'trickEnd') R.finishTrick(g);
         else R.nextRound(g);
@@ -57,4 +72,5 @@ for (let n = R.MIN_PLAYERS; n <= R.MAX_PLAYERS; n++) {
     }
   }
 }
-console.log('All checks passed. Bots hit ' + Math.round(100 * hits / calls) + '% of their calls.');
+assert(picks > 0);
+console.log('All checks passed. Bots made ' + Math.round(100 * hits / calls) + '% of their bids.');

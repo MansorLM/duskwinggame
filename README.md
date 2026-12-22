@@ -1,6 +1,6 @@
 # Duskwing
 
-An online trick-taking card game for 2 to 6 players. Call how many tricks you'll take, then take exactly that many. It is plain HTML, CSS and JavaScript with no build step, no accounts and no server to run.
+A fantasy trick-taking card game for 2 to 6 players (best with 3 or more). Bid how many tricks you'll take, then take exactly that many. It is plain HTML, CSS and JavaScript with no build step, no accounts and no server to run.
 
 ## Put it on GitHub Pages
 
@@ -16,6 +16,12 @@ One person chooses **Make a room** and shares the code or invite link. Everyone 
 - Keep the host's tab open. The host's browser runs the game, so closing or refreshing it ends the game.
 - Guests can refresh and get their seat back. A bot plays for them while they are gone.
 - Online turns have a 60-second limit, after which a bot makes that move.
+
+## Rules in short
+
+- 60 cards: four suits numbered 1 to 13, four Sorcerers (always win) and four Fools (always lose).
+- One card each in round 1, two in round 2, and so on. A full game lasts until the deck runs out: 20 rounds with 3 players, 15 with 4, 12 with 5, 10 with 6. Two-player games stop at 20.
+- Exact bid: 20 points plus 10 per trick. Missed bid: lose 10 per trick over or under.
 
 ## If players can't connect
 
@@ -43,3 +49,5 @@ Players connect directly, so a technically minded player could see another playe
 test
 
 Easy things to change: suit names, card counts and `roundScore` in `rules.js`; colors at the top of `style.css`; `TURN_LIMIT` in `network.js`.
+
+After changing a file, raise the `?v=2` numbers in `index.html` so browsers load the new version.

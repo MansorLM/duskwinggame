@@ -10,12 +10,12 @@
 (function () {
   'use strict';
 
-  const PREFIX = 'duskwing-v1-';
+  const PREFIX = 'duskwing-v2-';
   const CODE_LETTERS = 'BCDFGHJKLMNPQRSTVWXZ'; // no vowels, so no accidental words
   const PEER_OPTIONS = window.DUSKWING_PEER_OPTIONS || {}; // see README: own server
   const TURN_LIMIT = 60000;   // an online player gets this long before a bot moves for them
   const SILENCE_LIMIT = 20000; // no message for this long counts as disconnected
-  const BOT_NAMES = ['Pip', 'Juniper', 'Moss', 'Clover', 'Wick', 'Fable'];
+  const BOT_NAMES = ['Bramble', 'Orrin', 'Sable', 'Thistle', 'Quill', 'Wren'];
 
   const makeCode = () => Array.from({ length: 5 },
     () => CODE_LETTERS[Math.floor(Math.random() * CODE_LETTERS.length)]).join('');
@@ -29,7 +29,7 @@
     let game = null;
     let timer = null;
     let closed = false;
-    let peak = 6;
+    let peak = 20; // most rounds to play; the deck may allow fewer
     let code = null;
     // The host is always seat 0
     let members = [{ name: cleanName(name), token: null, conn: null, bot: false, away: false }];
@@ -69,17 +69,15 @@
       if (!game) return;
       const later = (ms, action) => { timer = setTimeout(() => { action(); update(); }, ms); };
       const automatic = seat => members[seat].bot || members[seat].away;
-      const botBids = seats => seats.forEach(s => Rules.bid(game, s, Rules.botBid(game, s)));
 
-      if (game.phase === 'bid') {
-        const waiting = game.bids.map((b, s) => (b === null ? s : -1)).filter(s => s >= 0);
-        const bots = waiting.filter(automatic);
-        if (bots.length) later(700, () => botBids(bots));
-        else if (!solo) later(TURN_LIMIT, () => botBids(waiting));
-      } else if (game.phase === 'play') {
+      if (game.phase === 'trump' || game.phase === 'bid' || game.phase === 'play') {
         const seat = game.turn;
-        const move = () => Rules.play(game, seat, Rules.botPlay(game, seat));
-        if (automatic(seat)) later(900, move);
+        const move = () => {
+          if (game.phase === 'trump') Rules.chooseTrump(game, seat, Rules.botTrump(game, seat));
+          else if (game.phase === 'bid') Rules.bid(game, seat, Rules.botBid(game, seat));
+          else Rules.play(game, seat, Rules.botPlay(game, seat));
+        };
+        if (automatic(seat)) later(game.phase === 'play' ? 900 : 700, move);
         else if (!solo) later(TURN_LIMIT, move);
       } else if (game.phase === 'trickEnd') {
         later(2200, () => Rules.finishTrick(game));
@@ -92,6 +90,7 @@
     function act(seat, message) {
       if (!game || !message) return;
       let changed = false;
+      if (message.type === 'trump') changed = Rules.chooseTrump(game, seat, message.suit);
       if (message.type === 'bid') changed = Rules.bid(game, seat, message.amount);
       if (message.type === 'play') changed = Rules.play(game, seat, message.card);
       if (changed) update();
