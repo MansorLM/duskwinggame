@@ -5,34 +5,91 @@
  * sends each player only what that player may see. Guests send requests ("call 2",
  * "play card 0-7") and the host checks them against the rules.
  *
- * PeerJS introduces the browsers to each other; after that they talk directly (WebRTC).
+ * Messages travel through a Firebase Realtime Database, over ordinary secure web traffic:
+ *   rooms/CODE/host           the host's id (the room is open while this exists)
+ *   rooms/CODE/players/ID     written by a guest to take a seat; removed when they leave
+ *   rooms/CODE/moves/ID/...   a guest's requests; the host deletes each one after reading it
+ *   rooms/CODE/views/ID       what that guest may see, written by the host
+ * Firebase deletes the room when the host's tab closes.
  */
 (function () {
   'use strict';
 
   const PREFIX = 'duskwing-v2-';
   const CODE_LETTERS = 'BCDFGHJKLMNPQRSTVWXZ'; // no vowels, so no accidental words
-  const PEER_OPTIONS = window.DUSKWING_PEER_OPTIONS || {}; // see README: own server
   const TURN_LIMIT = 60000;   // an online player gets this long before a bot moves for them
-  const SILENCE_LIMIT = 20000; // no message for this long counts as disconnected
+  const START_LIMIT = 15000;  // give up if Firebase has not answered by then
+  const HOST_WAIT = 45000;    // how long guests wait for a host who dropped out
   const BOT_NAMES = ['Bramble', 'Orrin', 'Sable', 'Thistle', 'Quill', 'Wren'];
 
   const makeCode = () => Array.from({ length: 5 },
     () => CODE_LETTERS[Math.floor(Math.random() * CODE_LETTERS.length)]).join('');
   const cleanName = name => String(name || '').replace(/\s+/g, ' ').trim().slice(0, 14) || 'Player';
 
+  // ---------- Firebase ----------
+
+  const problem = code => Object.assign(new Error(code), { code });
+
+  function withLimit(promise) {
+    let timer;
+    const limit = new Promise((_, reject) => { timer = setTimeout(() => reject(problem('timeout')), START_LIMIT); });
+    return Promise.race([promise, limit]).finally(() => clearTimeout(timer));
+  }
+
+  let openRooms = 0; // online rooms in this tab, so the last one out can hang up
+
+  // Sign in without an account. The id lasts as long as the tab, so a refresh keeps the same seat.
+  async function signIn() {
+    if (!firebase.apps.length) {
+      const config = window.DUSKWING_FIREBASE;
+      if (!config || !config.apiKey || config.apiKey.startsWith('PASTE')) throw problem('no-config');
+      if (!config.databaseURL) throw problem('no-database-url');
+      firebase.initializeApp(config);
+    }
+    const auth = firebase.auth();
+    await auth.setPersistence(firebase.auth.Auth.Persistence.SESSION);
+    const { user } = await auth.signInAnonymously();
+    const db = firebase.database();
+    db.goOnline();
+    return { db, uid: user.uid };
+  }
+
+  // The free plan counts open connections, so do not hold one on the home screen
+  function hangUp() {
+    openRooms--;
+    if (openRooms > 0 || !firebase.apps.length) return;
+    try { firebase.database().goOffline(); } catch (e) { /* bad settings, so it never connected */ }
+  }
+
+  function explain(error) {
+    const code = String((error && error.code) || '');
+    console.error('Duskwing:', error);
+    if (code === 'no-config') return 'Online rooms are not set up yet. Add your Firebase settings to firebase-config.js.';
+    if (code === 'no-database-url') return 'firebase-config.js is missing its databaseURL.';
+    if (/operation-not-allowed|configuration-not-found|admin-restricted/.test(code)) return 'Turn on Anonymous sign-in in the Firebase console.';
+    if (/too-many-requests|quota/.test(code)) return 'Too many new players from this network at once. Try again later, or raise the sign-up quota in Firebase.';
+    if (/api-key/.test(code)) return 'Firebase did not accept the apiKey in firebase-config.js.';
+    if (/permission.denied/i.test(code)) return 'Firebase refused the room. Check that the database rules are published.';
+    return 'Could not reach the room service. Check your connection, or ask whether this network blocks Firebase.';
+  }
+
+  const parse = text => { try { return JSON.parse(text); } catch (e) { return null; } };
+
   // ---------- Host ----------
 
   /* events: onView(view), onStatus(text), onFatal(text), onReady() */
   function hostRoom({ name, solo, events }) {
-    let peer = null;
+    let db = null;
+    let roomRef = null;
+    let uid = null;
+    let stopListening = [];
     let game = null;
     let timer = null;
     let closed = false;
     let peak = 20; // most rounds to play; the deck may allow fewer
     let code = null;
     // The host is always seat 0
-    let members = [{ name: cleanName(name), token: null, conn: null, bot: false, away: false }];
+    let members = [{ name: cleanName(name), uid: null, bot: false, away: false }];
 
     function uniqueName(wanted) {
       const base = cleanName(wanted);
@@ -54,10 +111,15 @@
       };
     }
 
+    // "visit" says which visit to the room this answers, so nobody acts on an old message
+    function send(member, message) {
+      roomRef.child('views/' + member.uid).set(JSON.stringify({ ...message, visit: member.visit })).catch(() => {});
+    }
+
     function update() {
       if (closed) return;
       members.forEach((m, seat) => {
-        if (m.conn && m.conn.open) m.conn.send(viewForSeat(seat));
+        if (m.uid && !m.away) send(m, viewForSeat(seat));
       });
       events.onView(viewForSeat(0));
       schedule();
@@ -96,93 +158,129 @@
       if (changed) update();
     }
 
-    function join(conn, message) {
-      const refuse = text => {
-        conn.send({ type: 'refused', text });
-        setTimeout(() => conn.close(), 500);
-      };
-      const token = String(message.token || '').slice(0, 60);
-      const returning = members.find(m => m.token && m.token === token);
+    function join(id, visitor) {
+      if (!visitor || typeof visitor !== 'object') return;
+      const visit = String(visitor.visit || '');
+      const refuse = text => send({ uid: id, visit }, { type: 'refused', text });
+      const returning = members.find(m => m.uid === id);
       if (returning) {
-        const old = returning.conn;
-        returning.conn = conn;
+        returning.visit = visit;
         returning.away = false;
-        if (old && old !== conn && old.open) {
-          old.send({ type: 'refused', text: 'This seat was opened in another tab.' });
-          setTimeout(() => old.close(), 500);
-        }
       } else {
         if (game) return refuse('That game has already started. Ask the host to let you in next game.');
         if (members.length >= Rules.MAX_PLAYERS) return refuse('That room is full.');
-        members.push({ name: uniqueName(message.name), token, conn, bot: false, away: false });
+        members.push({ name: uniqueName(visitor.name), uid: id, visit, bot: false, away: false });
       }
       update();
     }
 
-    function leave(conn) {
-      const member = members.find(m => m.conn === conn);
+    function leave(id) {
+      const member = members.find(m => m.uid === id);
       if (!member) return;
-      member.conn = null;
       if (game) member.away = true; // a bot covers the seat until they return
       else members = members.filter(m => m !== member);
       update();
     }
 
-    function open() {
-      code = makeCode();
-      peer = new Peer(PREFIX + code, PEER_OPTIONS);
-      peer.on('open', () => { events.onStatus(''); events.onReady(); update(); });
-      peer.on('connection', conn => {
-        conn.lastHeard = Date.now();
-        conn.on('data', message => {
-          conn.lastHeard = Date.now();
-          if (!message || typeof message !== 'object') return;
-          if (message.type === 'join') return join(conn, message);
-          if (message.type === 'ping') return conn.send({ type: 'pong' });
-          const seat = members.findIndex(m => m.conn === conn);
-          if (seat > 0) act(seat, message);
-        });
-        conn.on('close', () => leave(conn));
-        conn.on('error', () => leave(conn));
-      });
-      peer.on('disconnected', () => {
-        // Current players stay connected; this only affects new arrivals
-        setTimeout(() => { if (!closed && !peer.destroyed) peer.reconnect(); }, 3000);
-      });
-      peer.on('error', error => {
-        if (error.type === 'unavailable-id') { peer.destroy(); return open(); }
-        if (error.type === 'browser-incompatible') return events.onFatal('This browser does not support online rooms.');
-        if (members.length > 1 || game) return;
-        events.onFatal('Could not reach the room service. Check your connection; some school networks block it.');
+    function listen(ref, event, action) {
+      ref.on(event, action, () => {}); // a refused read just means the room is gone; see watchRoom
+      stopListening.push(() => ref.off(event, action));
+    }
+
+    function hearPlayers() {
+      const players = roomRef.child('players');
+      const moves = {};
+      const arrive = snap => {
+        const id = snap.key;
+        if (!moves[id]) {
+          moves[id] = true;
+          listen(roomRef.child('moves/' + id), 'child_added', move => {
+            move.ref.remove().catch(() => {});
+            const seat = members.findIndex(m => m.uid === id);
+            if (seat > 0) act(seat, parse(move.val()));
+          });
+        }
+        join(id, parse(snap.val()));
+      };
+      listen(players, 'child_added', arrive);
+      listen(players, 'child_changed', arrive);
+      listen(players, 'child_removed', snap => {
+        roomRef.child('views/' + snap.key).remove().catch(() => {});
+        leave(snap.key);
       });
     }
 
-    const watchdog = setInterval(() => {
-      members.forEach(m => {
-        if (m.conn && Date.now() - m.conn.lastHeard > SILENCE_LIMIT) {
-          const conn = m.conn;
-          leave(conn);
-          conn.close();
+    async function publish() {
+      stopListening.forEach(stop => stop());
+      stopListening = [];
+      await roomRef.set({ host: uid, created: firebase.database.ServerValue.TIMESTAMP });
+      if (closed) return;
+      await roomRef.onDisconnect().remove();
+      if (!closed) hearPlayers();
+    }
+
+    // If the host's connection drops, Firebase deletes the room. Put it back under the same code.
+    function watchRoom() {
+      let restoring = false;
+      let connected = true;
+      let here = true;
+      const restore = async () => {
+        if (closed || restoring || here || !connected) return;
+        restoring = true;
+        members.filter(m => m.uid).forEach(m => leave(m.uid)); // guests sit down again by themselves
+        try { await publish(); } catch (e) { console.error('Duskwing:', e); }
+        restoring = false;
+        if (!here) setTimeout(restore, 1000);
+      };
+      const connection = db.ref('.info/connected');
+      const host = roomRef.child('host');
+      const onConnection = snap => {
+        connected = snap.val() === true;
+        events.onStatus(connected ? '' : 'Connection lost. Reconnecting…');
+        if (connected) {
+          roomRef.onDisconnect().remove().catch(() => {});
+          restore();
         }
-      });
-    }, 5000);
+      };
+      const onHost = snap => { here = snap.exists(); restore(); };
+      connection.on('value', onConnection);
+      host.on('value', onHost);
+      return () => { connection.off('value', onConnection); host.off('value', onHost); };
+    }
+
+    let stopWatching = () => {};
+
+    async function open() {
+      ({ db, uid } = await signIn());
+      for (let tries = 1; !closed; tries++) {
+        code = makeCode();
+        roomRef = db.ref('rooms/' + code);
+        try {
+          await publish();
+          break;
+        } catch (error) {
+          if (tries === 4) throw error; // a taken code is refused too, so try a few
+        }
+      }
+      if (closed) return;
+      stopWatching = watchRoom();
+      events.onStatus('');
+      events.onReady();
+      update();
+    }
 
     const room = {
       act: message => act(0, message),
       addBot() {
         if (game || members.length >= Rules.MAX_PLAYERS) return;
         const free = BOT_NAMES.find(b => !members.some(m => m.name === b)) || 'Bot';
-        members.push({ name: uniqueName(free), token: null, conn: null, bot: true, away: false });
+        members.push({ name: uniqueName(free), uid: null, bot: true, away: false });
         update();
       },
       remove(seat) {
         if (game || seat < 1 || !members[seat]) return;
         const [gone] = members.splice(seat, 1);
-        if (gone.conn) {
-          const conn = gone.conn;
-          conn.send({ type: 'refused', text: 'The host removed you from the room.' });
-          setTimeout(() => conn.close(), 500);
-        }
+        if (gone.uid) send(gone, { type: 'refused', text: 'The host removed you from the room.' });
         update();
       },
       setPeak(value) { if (!game) { peak = value; update(); } },
@@ -199,11 +297,19 @@
         update();
       },
       close() {
+        if (closed) return;
         closed = true;
         clearTimeout(timer);
-        clearInterval(watchdog);
-        members.forEach(m => { if (m.conn) m.conn.close(); });
-        if (peer) peer.destroy();
+        if (solo) return;
+        stopWatching();
+        stopListening.forEach(stop => stop());
+        if (!roomRef) return hangUp();
+        const guests = members.filter(m => m.uid && !m.away);
+        guests.forEach(m => send(m, { type: 'refused', text: 'The host closed the room.' }));
+        // Leave a moment for guests to read that before the room goes
+        setTimeout(() => {
+          withLimit(roomRef.remove()).catch(() => {}).then(hangUp);
+        }, guests.length ? 1500 : 0);
       }
     };
 
@@ -211,8 +317,9 @@
       room.addBot(); room.addBot(); room.addBot();
       events.onReady();
     } else {
+      openRooms++;
       events.onStatus('Opening a room…');
-      open();
+      withLimit(open()).catch(error => { if (!closed) events.onFatal(explain(error)); });
     }
     return room;
   }
@@ -220,94 +327,107 @@
   // ---------- Guest ----------
 
   function joinRoom({ name, code, events }) {
-    const token = seatToken();
-    let peer = null;
-    let conn = null;
+    const visit = Math.random().toString(36).slice(2);
     let closed = false;
     let everJoined = false;
-    let attempts = 0;
-    let lastHeard = Date.now();
-    let retryTimer = null;
-
-    function seatToken() {
-      // Kept per tab, so a refresh gets the same seat back
-      try {
-        let saved = sessionStorage.getItem('duskwing-token');
-        if (!saved) {
-          saved = Math.random().toString(36).slice(2) + Date.now().toString(36);
-          sessionStorage.setItem('duskwing-token', saved);
-        }
-        return saved;
-      } catch (e) {
-        return Math.random().toString(36).slice(2);
-      }
-    }
+    let replaced = false; // another tab took over this seat
+    let roomRef = null;
+    let me = null;
+    let uid = null;
+    let stopListening = [];
+    let hostHere = false;
+    let hostTimer = null;
+    let sitTimer = null;
 
     function fail(text) {
+      if (closed) return;
       room.close();
       events.onFatal(text);
     }
 
-    function retry(reason) {
-      if (closed || retryTimer) return;
-      attempts++;
-      if (attempts > (everJoined ? 12 : 3)) {
-        return fail(everJoined ? 'Lost the connection to the host.' : reason);
-      }
-      events.onStatus(everJoined ? 'Connection lost. Reconnecting…' : 'Still trying to connect…');
-      retryTimer = setTimeout(() => { retryTimer = null; connect(); }, 2500);
+    function listen(ref, action) {
+      const onValue = snap => { if (!closed) action(snap); };
+      ref.on('value', onValue, error => fail(explain(error)));
+      stopListening.push(() => ref.off('value', onValue));
     }
 
-    function connect() {
-      if (peer) peer.destroy();
-      lastHeard = Date.now();
-      const thisPeer = peer = new Peer(PEER_OPTIONS);
-      const current = () => !closed && peer === thisPeer;
-      thisPeer.on('open', () => {
-        if (!current()) return;
-        conn = thisPeer.connect(PREFIX + code, { reliable: true });
-        conn.on('open', () => conn.send({ type: 'join', name, token }));
-        conn.on('data', message => {
-          if (!current() || !message) return;
-          lastHeard = Date.now();
-          if (message.type === 'refused') return fail(message.text);
-          if (message.type === 'view') {
-            attempts = 0;
-            events.onStatus('');
-            if (!everJoined) { everJoined = true; events.onReady(); }
-            events.onView(message);
-          }
-        });
-        conn.on('close', () => { if (current()) retry('The room closed.'); });
+    // Take a seat. Also runs again whenever the seat disappears after a dropped connection.
+    function sit(delay) {
+      if (sitTimer) return;
+      sitTimer = setTimeout(() => {
+        sitTimer = null;
+        if (closed || !hostHere) return;
+        me.onDisconnect().remove().catch(() => {});
+        me.set(JSON.stringify({ name: String(name).slice(0, 14), visit })).catch(() => {});
+      }, delay);
+    }
+
+    async function open() {
+      const signedIn = await signIn();
+      if (closed) return;
+      uid = signedIn.uid;
+      roomRef = signedIn.db.ref('rooms/' + code);
+      me = roomRef.child('players/' + uid);
+      const found = await roomRef.child('host').get();
+      if (closed) return;
+      if (!found.exists()) return fail('No room with the code ' + code + '. Check it with the host.');
+
+      listen(signedIn.db.ref('.info/connected'), snap => {
+        if (!snap.val()) return events.onStatus(everJoined ? 'Connection lost. Reconnecting…' : 'Joining room ' + code + '…');
+        me.onDisconnect().remove().catch(() => {});
+        if (everJoined && hostHere) events.onStatus('');
       });
-      thisPeer.on('error', error => {
-        if (!current()) return;
-        if (error.type === 'peer-unavailable') {
-          if (!everJoined) return fail('No room with the code ' + code + '. Check it with the host.');
-          return retry();
+      listen(roomRef.child('host'), snap => {
+        hostHere = snap.exists();
+        clearTimeout(hostTimer);
+        if (hostHere) return sit(0);
+        events.onStatus('The host lost their connection. Waiting for them…');
+        hostTimer = setTimeout(() => fail('The host left, so the room closed.'), HOST_WAIT);
+      });
+      let seated = false;
+      listen(me, snap => {
+        const seat = parse(snap.val());
+        if (!seat) {
+          if (seated) sit(1000);
+          seated = false;
+        } else if (seat.visit === visit) {
+          seated = true;
+        } else if (seated) {
+          replaced = true;
+          fail('This seat was opened in another tab.');
         }
-        retry('Could not reach the room. Some school networks block direct connections; try another network.');
+      });
+      await new Promise(resolve => {
+        listen(roomRef.child('views/' + uid), snap => {
+          const message = parse(snap.val());
+          if (!message || message.visit !== visit) return;
+          resolve();
+          if (message.type === 'refused') return fail(message.text);
+          if (message.type !== 'view') return;
+          events.onStatus('');
+          if (!everJoined) { everJoined = true; events.onReady(); }
+          events.onView(message);
+        });
       });
     }
-
-    const heartbeat = setInterval(() => {
-      if (conn && conn.open) conn.send({ type: 'ping' });
-      if (Date.now() - lastHeard > SILENCE_LIMIT) {
-        retry('Could not connect to the host. Some school networks block direct connections; try another network.');
-      }
-    }, 5000);
 
     const room = {
-      act(message) { if (conn && conn.open) conn.send(message); },
+      act(message) {
+        if (roomRef && !closed) roomRef.child('moves/' + uid).push(JSON.stringify(message)).catch(() => {});
+      },
       close() {
+        if (closed) return;
         closed = true;
-        clearInterval(heartbeat);
-        clearTimeout(retryTimer);
-        if (peer) peer.destroy();
+        clearTimeout(hostTimer);
+        clearTimeout(sitTimer);
+        stopListening.forEach(stop => stop());
+        if (!me || replaced) return hangUp();
+        withLimit(me.remove()).catch(() => {}).then(hangUp);
       }
     };
+    openRooms++;
     events.onStatus('Joining room ' + code + '…');
-    connect();
+    withLimit(open()).catch(error => fail(explain(error)));
     return room;
   }
 

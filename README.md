@@ -1,6 +1,6 @@
 # Duskwing
 
-A fantasy trick-taking card game for 2 to 6 players (best with 3 or more). Bid how many tricks you'll take, then take exactly that many. It is plain HTML, CSS and JavaScript with no build step, no accounts and no server to run.
+A fantasy trick-taking card game for 2 to 6 players (best with 3 or more). Bid how many tricks you'll take, then take exactly that many. It is plain HTML, CSS and JavaScript with no build step, no player accounts and no server to run. Online rooms use a free Firebase project.
 
 ## Put it on GitHub Pages
 
@@ -23,17 +23,24 @@ One person chooses **Make a room** and shares the code or invite link. Everyone 
 - One card each in round 1, two in round 2, and so on. A full game lasts until the deck runs out: 20 rounds with 3 players, 15 with 4, 12 with 5, 10 with 6. Two-player games stop at 20.
 - Exact bid: 20 points plus 10 per trick. Missed bid: lose 10 per trick over or under.
 
+## Set up online rooms (once)
+
+Do these in order. The database has to exist before step 4, or its address will be missing from your settings.
+
+1. **Project.** At [console.firebase.google.com](https://console.firebase.google.com), create a project. Google Analytics is not needed, and neither is a paid plan.
+2. **Database.** Go to **Databases & Storage > Realtime Database > Create database**. Pick the **United States** location and **Locked mode**. Then open its **Rules** tab, replace everything there with the contents of `database.rules.json`, and choose **Publish**.
+3. **Sign-in.** Go to **Security > Authentication > Sign-in method** and enable **Anonymous**. Players never see a sign-in; it gives each browser tab an id so the rules can keep hands private.
+4. **Settings.** In **Project settings > General > Your apps**, add a web app (the `</>` icon). Copy the values from the `firebaseConfig` it shows into `firebase-config.js`, including `databaseURL`.
+5. Commit `firebase-config.js` to the repository. Firebase web settings are meant to be public. GitHub may still send an alert about the `apiKey`; the published rules are what protect the database.
+
 ## If players can't connect
 
-Rooms use [PeerJS](https://peerjs.com), whose free public service introduces the browsers to each other. After that they talk directly over WebRTC. Some school and office networks block this. Test on your network before planning around it.
+The game shows a message saying what went wrong. If it says the service can't be reached, the network may be blocking `firebaseio.com`, `identitytoolkit.googleapis.com` or `securetoken.googleapis.com`.
 
-To use your own PeerJS server, add this to `index.html` above the `network.js` line:
+- The free plan allows 100 connections at once. Each open player tab in a room uses one.
+- Firebase limits new anonymous sign-ups from one internet address over a short time, and a whole school may share one address. Each new tab counts; a refresh does not. You can raise the limit temporarily under **Security > Authentication > Sign-in method**.
 
-```html
-<script>window.DUSKWING_PEER_OPTIONS = { host: 'peer.example.com', port: 443, path: '/', secure: true };</script>
-```
-
-Players connect directly, so a technically minded player could see another player's IP address. The host's browser also holds every hand, so a determined host could look.
+Names and moves pass through your Firebase project while a room is open, and the room is deleted when the host leaves. Players cannot see each other's IP addresses or hands. The host's browser holds every hand, so a determined host could look.
 
 ## Files
 
@@ -44,10 +51,10 @@ Players connect directly, so a technically minded player could see another playe
 | `ui.js` | Draws the screens and the card art. |
 | `style.css` | Colors and layout. |
 | `test.js` | Rule checks. Run with `node test.js`. |
-| `vendor/peerjs.min.js` | PeerJS, MIT license. |
-
-test
+| `firebase-config.js` | Your Firebase project's settings. |
+| `database.rules.json` | Who may read and write what. Paste into Firebase. |
+| `vendor/firebase-*.js` | Firebase 13.5.1, Apache 2.0 license. |
 
 Easy things to change: suit names, card counts and `roundScore` in `rules.js`; colors at the top of `style.css`; `TURN_LIMIT` in `network.js`.
 
-After changing a file, raise the `?v=2` numbers in `index.html` so browsers load the new version.
+After changing a file, raise the `?v=3` numbers in `index.html` so browsers load the new version.

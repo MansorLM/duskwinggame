@@ -6,7 +6,7 @@
   <title>Duskwing</title>
   <meta name="description" content="A fantasy trick-taking card game for 2 to 6 players.">
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='-50 -50 100 100'%3E%3Cg fill='%23b98216'%3E%3Cpath d='M-27 24C-18 2 -12 -24 17 -47C12 -30 20 -4 27 24Z'/%3E%3Cellipse cy='30' rx='46' ry='11'/%3E%3C/g%3E%3C/svg%3E">
-  <link rel="stylesheet" href="style.css?v=2">
+  <link rel="stylesheet" href="style.css?v=3">
 </head>
 <body>
   <p id="status" role="status"></p>
@@ -43,9 +43,12 @@
   </dialog>
   <dialog id="scores" aria-label="Scores"></dialog>
 
-  <script src="vendor/peerjs.min.js?v=2"></script>
-  <script src="rules.js?v=2"></script>
-  <script src="network.js?v=2"></script>
-  <script src="ui.js?v=2"></script>
+  <script src="vendor/firebase-app-compat.js?v=3"></script>
+  <script src="vendor/firebase-auth-compat.js?v=3"></script>
+  <script src="vendor/firebase-database-compat.js?v=3"></script>
+  <script src="firebase-config.js?v=3"></script>
+  <script src="rules.js?v=3"></script>
+  <script src="network.js?v=3"></script>
+  <script src="ui.js?v=3"></script>
 </body>
 </html>
